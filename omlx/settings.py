@@ -594,6 +594,8 @@ VALID_MEMORY_GUARD_TIERS: set[str] = {"safe", "balanced", "aggressive", "custom"
 SPLASH_KV_FORMATS = frozenset({"int8", "bf16"})
 # Activation precisions `splash serve --activations` accepts (Splash 1.6.1+).
 SPLASH_ACTIVATIONS = frozenset({"auto", "bf16"})
+# Weight loads `splash serve --weights` accepts (Splash 1.7.4+).
+SPLASH_WEIGHTS = frozenset({"original", "auto"})
 # `splash serve --max-concurrent-requests` accepts 1-8.
 SPLASH_MAX_CONCURRENT_REQUESTS = 8
 
@@ -1024,6 +1026,7 @@ class IntegrationSettings:
     splash_path: str | None = None
     splash_kv_format: str = "int8"  # "int8" | "bf16"
     splash_activations: str = "bf16"  # "auto" | "bf16" (Splash 1.6.1+)
+    splash_weights: str = "original"  # "original" | "auto" (Splash 1.7.4+)
     splash_max_memory_gb: float | None = None  # None = what the ceiling leaves
     splash_ssd_cache_gb: float | None = None  # None = oMLX's SSD cache size
     splash_ane_prefill: bool = True
@@ -1058,6 +1061,7 @@ class IntegrationSettings:
             "splash_path": self.splash_path,
             "splash_kv_format": self.splash_kv_format,
             "splash_activations": self.splash_activations,
+            "splash_weights": self.splash_weights,
             "splash_max_memory_gb": self.splash_max_memory_gb,
             "splash_ssd_cache_gb": self.splash_ssd_cache_gb,
             "splash_ane_prefill": self.splash_ane_prefill,
@@ -1102,6 +1106,7 @@ class IntegrationSettings:
             splash_path=data.get("splash_path") or None,
             splash_kv_format=data.get("splash_kv_format", "int8"),
             splash_activations=data.get("splash_activations", "bf16"),
+            splash_weights=data.get("splash_weights", "original"),
             splash_max_memory_gb=data.get("splash_max_memory_gb"),
             splash_ssd_cache_gb=data.get("splash_ssd_cache_gb"),
             splash_ane_prefill=data.get("splash_ane_prefill", True),
@@ -1988,6 +1993,8 @@ class GlobalSettings:
             errors.append(
                 f"splash_activations must be one of {sorted(SPLASH_ACTIVATIONS)}"
             )
+        if self.integrations.splash_weights not in SPLASH_WEIGHTS:
+            errors.append(f"splash_weights must be one of {sorted(SPLASH_WEIGHTS)}")
         memory = self.integrations.splash_max_memory_gb
         if memory is not None and memory <= 0:
             errors.append("splash_max_memory_gb must be > 0")

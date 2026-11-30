@@ -106,6 +106,7 @@ from ..request import live_decode_rate
 from ..settings import (
     BURST_DECODE_MODES,
     SPLASH_ACTIVATIONS,
+    SPLASH_WEIGHTS,
     SPLASH_KV_FORMATS,
     SPLASH_MAX_CONCURRENT_REQUESTS,
     ConcurrentPriority,
@@ -912,6 +913,7 @@ class GlobalSettingsRequest(BaseModel):
     splash_path: str | None = None
     splash_kv_format: str | None = None
     splash_activations: str | None = None
+    splash_weights: str | None = None
     splash_max_memory_gb: float | None = None
     splash_ssd_cache_gb: float | None = None
     splash_ane_prefill: bool | None = None
@@ -5141,6 +5143,7 @@ def _global_settings_response(global_settings):
             "splash_path": global_settings.integrations.splash_path,
             "splash_kv_format": global_settings.integrations.splash_kv_format,
             "splash_activations": global_settings.integrations.splash_activations,
+            "splash_weights": global_settings.integrations.splash_weights,
             "splash_max_memory_gb": global_settings.integrations.splash_max_memory_gb,
             "splash_ssd_cache_gb": global_settings.integrations.splash_ssd_cache_gb,
             "splash_ane_prefill": global_settings.integrations.splash_ane_prefill,
@@ -6081,6 +6084,14 @@ async def update_global_settings(
                 detail=f"splash_activations must be one of {sorted(SPLASH_ACTIVATIONS)}",
             )
         global_settings.integrations.splash_activations = request.splash_activations
+        integrations_changed = True
+    if "splash_weights" in request.model_fields_set:
+        if request.splash_weights not in SPLASH_WEIGHTS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"splash_weights must be one of {sorted(SPLASH_WEIGHTS)}",
+            )
+        global_settings.integrations.splash_weights = request.splash_weights
         integrations_changed = True
     if "splash_max_memory_gb" in request.model_fields_set:
         memory = request.splash_max_memory_gb

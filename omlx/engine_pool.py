@@ -2520,6 +2520,7 @@ class EnginePool:
                 max_memory_bytes=budget,
                 kv_format=integrations.splash_kv_format,
                 activations=integrations.splash_activations,
+                weights=integrations.splash_weights,
                 ane_prefill=integrations.splash_ane_prefill,
                 cache_disk_bytes=cache_disk_bytes,
                 cache_dir=cache_dir,

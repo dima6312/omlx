@@ -1171,13 +1171,34 @@ class TestRequestTranslation:
 
         assert "--activations" not in engine._serve_command(9000)
 
-    def test_serve_command_leaves_auto_activations_to_splash(self, tmp_path):
-        engine = _engine(tmp_path, version="1.6.1", activations="auto")
+    def test_serve_command_sends_auto_activations(self, tmp_path):
+        # Splash 1.7.4 runs Inkling-2 on bf16 when the flag is missing.
+        engine = _engine(tmp_path, version="1.7.4", activations="auto")
 
-        assert "--activations" not in engine._serve_command(9000)
+        command = engine._serve_command(9000)
+
+        assert command[command.index("--activations") + 1] == "auto"
 
     def test_default_activation_precision_keeps_bf16(self):
         assert SplashOptions().activations == "bf16"
+
+    def test_serve_command_sends_auto_weights_when_supported(self, tmp_path):
+        engine = _engine(tmp_path, version="1.7.4", weights="auto")
+
+        command = engine._serve_command(9000)
+
+        assert command[command.index("--weights") + 1] == "auto"
+
+    def test_serve_command_skips_weights_for_older_launchers(self, tmp_path):
+        # Splash < 1.7.4 rejects --weights.
+        engine = _engine(tmp_path, version="1.7.3", weights="auto")
+
+        assert "--weights" not in engine._serve_command(9000)
+
+    def test_serve_command_leaves_original_weights_to_splash(self, tmp_path):
+        engine = _engine(tmp_path, version="1.7.4")
+
+        assert "--weights" not in engine._serve_command(9000)
 
     @pytest.mark.parametrize(
         ("version", "limit", "sent"),

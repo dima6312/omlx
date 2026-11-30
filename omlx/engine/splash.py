@@ -150,8 +150,12 @@ SPLIT_GGUF_VERSION = (1, 4, 0)
 PRUNED_EXPERTS_VERSION = (1, 4, 1)
 # Splash 1.6.1 adds --activations; older launchers reject the flag. From that
 # release on M5+ `auto` quantizes attention queries to int8, so oMLX pins bf16
-# by default and only sends the flag where it is understood.
+# by default and only sends the flag where it is understood. The flag goes out
+# for `auto` too: from 1.7.4 a start without it runs Inkling-2 on bf16.
 ACTIVATIONS_VERSION = (1, 6, 1)
+# Splash 1.7.4 adds --weights and loads BF16/F16 projections as stored by
+# default; `auto` keeps 1.7.3's Q8_0 load at about half their bytes.
+WEIGHTS_VERSION = (1, 7, 4)
 PLE_STREAM_VERSION = (1, 6, 1)
 PLE_ROW_CACHE_BYTES = 237 * 1024 * 1024
 _PLE_TENSOR = "per_layer_token_embd.weight"
@@ -329,6 +333,10 @@ class SplashBinary:
     @property
     def accepts_activations(self) -> bool:
         return self.version_tuple >= ACTIVATIONS_VERSION
+
+    @property
+    def accepts_weights(self) -> bool:
+        return self.version_tuple >= WEIGHTS_VERSION
 
     @property
     def accepts_max_concurrent_requests(self) -> bool:
@@ -1274,6 +1282,7 @@ class SplashOptions:
     max_memory_bytes: int = 0
     kv_format: str = "int8"
     activations: str = "bf16"
+    weights: str = "original"
     ane_prefill: bool = True
     cache_disk_bytes: int = 0
     cache_dir: Path | None = None
@@ -1424,10 +1433,10 @@ class SplashEngine(BaseEngine):
             "--kv-format",
             options.kv_format,
         ]
-        # Splash defaults to auto; only an explicit bf16 needs the flag, and
-        # launchers before 1.6.1 would refuse to start on it.
-        if options.activations != "auto" and self._target.binary.accepts_activations:
+        if self._target.binary.accepts_activations:
             command += ["--activations", options.activations]
+        if options.weights != "original" and self._target.binary.accepts_weights:
+            command += ["--weights", options.weights]
         if model != self._repo_id:
             command += ["--served-model-name", self._repo_id]
         if not self._vision:
