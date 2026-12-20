@@ -229,6 +229,7 @@ from .api.utils import (
 )
 from .engine import BaseEngine, BatchedEngine, GenerationOutput, VLMBatchedEngine
 from .engine.distributed import DistributedInferenceError
+from .engine.splash import SplashEngine
 from .engine.vlm import MINIMAX_M3_MODEL_TYPES, _apply_qwen4_moe_reasoning_mode
 from .engine.embedding import EmbeddingEngine
 from .engine.reranker import RerankerEngine
@@ -7753,8 +7754,8 @@ async def stream_anthropic_messages(
         elif hasattr(engine, "tokenizer") and engine.tokenizer is not None:
             # Build the prompt using chat template
             template_kwargs = {"tokenize": False, "add_generation_prompt": True}
-            if kwargs.get("tools"):
-                template_kwargs["tools"] = kwargs["tools"]
+            if visible_tools := tools_for_header(kwargs.get("tools")):
+                template_kwargs["tools"] = visible_tools
             if kwargs.get("chat_template_kwargs"):
                 template_kwargs.update(kwargs["chat_template_kwargs"])
             prompt = engine.tokenizer.apply_chat_template(messages, **template_kwargs)
@@ -8190,7 +8191,7 @@ async def _prepare_anthropic_prompt(
     choice = request.tool_choice
     tools_disabled = isinstance(choice, AnthropicToolChoice) and choice.type == "none"
     # Subclasses can render their own prompts and need the full tool list.
-    local_render = type(engine) in (BatchedEngine, VLMBatchedEngine)
+    local_render = type(engine) in (BatchedEngine, VLMBatchedEngine, SplashEngine)
     # Inline definitions preserve the cached prefix. Without a cache marker,
     # prefer the header because some models otherwise repeat the search.
     if references and not request_has_cache_control(request):

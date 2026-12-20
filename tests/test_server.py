@@ -10,6 +10,7 @@ import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
@@ -23,6 +24,7 @@ from omlx.api.tool_calling import extract_tool_calls_with_thinking
 from omlx.engine.base import GenerationOutput
 from omlx.engine.batched import BatchedEngine
 from omlx.engine.decision import DecisionEngine
+from omlx.engine.splash import SplashEngine, SplashOptions, SplashTarget
 from omlx.engine.vlm import VLMBatchedEngine, _VLMMediaPrompt
 from omlx.engine_pool import EngineEntry
 from omlx.exceptions import (
@@ -2632,3 +2634,58 @@ def test_completions_grammar_reaches_the_engine(
     assert response.status_code == 200, response.text
     generated = streamed_kwargs[0] if stream else engine.generate.call_args.kwargs
     assert generated["compiled_grammar"] is compiled
+
+
+@pytest.mark.parametrize("marked", [True, False])
+def test_splash_gets_only_visible_tools(
+    served_vlm_engine, tool_search_body, monkeypatch, tmp_path, marked
+):
+    sent = {}
+
+    def splash(request):
+        if request.method == "POST":
+            sent.update(json.loads(request.content))
+        return httpx.Response(200, content=b"data: [DONE]\n\n")
+
+    class Tokenizer:
+        def apply_chat_template(self, messages, tools=None, **kwargs):
+            return "".join(t["function"]["name"] for t in tools or [])
+
+        def encode(self, text, **kwargs):
+            return list(text)
+
+    engine = SplashEngine(
+        model_name=str(tmp_path),
+        model_id="test-model",
+        target=SplashTarget(MagicMock(), "Qwen3.8-27B", tmp_path),
+        hub_dir=tmp_path,
+        log_dir=None,
+        options=SplashOptions(),
+    )
+    engine._tokenizer = Tokenizer()
+    engine._client = httpx.AsyncClient(
+        transport=httpx.MockTransport(splash), base_url="http://splash"
+    )
+    monkeypatch.setattr(srv, "get_engine_for_model", AsyncMock(return_value=engine))
+    tool_search_body["tools"].append(
+        {"name": "write", "input_schema": {}, "defer_loading": True}
+    )
+    if marked:
+        tool_search_body["tools"][0]["cache_control"] = {"type": "ephemeral"}
+    client = TestClient(srv.app)
+
+    count = client.post("/v1/messages/count_tokens", json=tool_search_body)
+    response = client.post("/v1/messages", json=dict(tool_search_body, stream=True))
+
+    visible = ["search"] if marked else ["search", "read"]
+    assert count.json()["input_tokens"] == len("".join(visible))
+    assert [t["function"]["name"] for t in sent["tools"]] == visible
+    assert (_READ_DEFINITION in sent["messages"][0]["content"]) is marked
+    start = next(
+        json.loads(line[6:])
+        for line in response.text.splitlines()
+        if line.startswith("data: ") and "message_start" in line
+    )
+    # A cache marker moves the whole prompt out of input_tokens.
+    expected = 0 if marked else len("".join(visible))
+    assert start["message"]["usage"]["input_tokens"] == expected

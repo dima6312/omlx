@@ -1454,6 +1454,121 @@ def _engine_with_transport(tmp_path, handler) -> SplashEngine:
     return engine
 
 
+class TestInklingToolMarkupFallback:
+    """A deferred tool is missing from Splash's list, so its call arrives as text."""
+
+    CALL = (
+        "<|message_model|>mcp__docs__fetch<|content_invoke_tool_json|>"
+        '{"name":"mcp__docs__fetch","args":{"url":"https://example.com"}}<|end_message|>'
+    )
+    DEFERRED = [
+        {
+            "type": "function",
+            "function": {"name": "mcp__docs__fetch"},
+            "_deferred": True,
+        }
+    ]
+
+    async def _outputs(self, tmp_path, *pieces, tools=None, finish="stop"):
+        def handler(request: httpx.Request) -> httpx.Response:
+            deltas = [p if isinstance(p, dict) else {"content": p} for p in pieces]
+            chunks = [{"choices": [{"delta": d}]} for d in deltas]
+            chunks.append({"choices": [{"delta": {}, "finish_reason": finish}]})
+            return httpx.Response(200, content=_sse(*chunks))
+
+        engine = _engine_with_transport(tmp_path, handler)
+        return [
+            o
+            async for o in engine.stream_chat(
+                [{"role": "user", "content": "hi"}], tools=tools
+            )
+        ]
+
+    async def test_calls_split_across_chunks_keep_the_text_around_them(self, tmp_path):
+        undeclared = self.CALL.replace("mcp__docs__fetch", "other")
+        second = self.CALL.replace("example.com", "example.org")
+        text = f"Intro. {undeclared}{self.CALL} Next. {second} Done."
+        pieces = [text[i : i + 9] for i in range(0, len(text), 9)]
+
+        outputs = await self._outputs(tmp_path, *pieces, tools=self.DEFERRED)
+
+        final = outputs[-1]
+        assert final.text == f"Intro. {undeclared} Next.  Done."
+        assert "".join(o.new_text for o in outputs) == final.text
+        assert final.finish_reason == "tool_calls"
+        assert [(c["name"], json.loads(c["arguments"])) for c in final.tool_calls] == [
+            ("mcp__docs__fetch", {"url": "https://example.com"}),
+            ("mcp__docs__fetch", {"url": "https://example.org"}),
+        ]
+
+    async def test_call_cut_at_the_token_limit_keeps_the_length_stop(self, tmp_path):
+        cut = '<|message_model|>mcp__docs__fetch<|content_invoke_tool_json|>{"name'
+
+        outputs = await self._outputs(
+            tmp_path, self.CALL + cut, tools=self.DEFERRED, finish="length"
+        )
+
+        final = outputs[-1]
+        assert final.text == cut
+        assert [c["name"] for c in final.tool_calls] == ["mcp__docs__fetch"]
+        assert final.finish_reason == "length"
+
+    @pytest.mark.parametrize(
+        "arguments", ['"arguments": {"x": 1}', '"arguments": "{\\"x\\": 1}"']
+    )
+    async def test_call_without_end_marker_is_parsed(self, tmp_path, arguments):
+        markup = (
+            "<|message_model|>mcp__docs__fetch<|content_invoke_tool_json|>"
+            f'{{"name": "mcp__docs__fetch", {arguments}}}'
+        )
+
+        outputs = await self._outputs(tmp_path, markup, tools=self.DEFERRED)
+
+        held, final = outputs
+        assert held.first_token_at is not None
+        assert [json.loads(c["arguments"]) for c in final.tool_calls] == [{"x": 1}]
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            '{"name": [], "args": {}}',
+            '{"name": "mcp__docs__fetch", "args": []}',
+            '{"name": "mcp__docs__fetch", "args": {"x": NaN}}',
+            "[" * 100_000,
+            "[]",
+            "{not json",
+        ],
+        ids=lambda body: body[:50],
+    )
+    async def test_rejected_call_stays_text(self, tmp_path, body):
+        markup = (
+            "<|message_model|>mcp__docs__fetch<|content_invoke_tool_json|>"
+            f"{body}<|end_message|>"
+        )
+
+        outputs = await self._outputs(tmp_path, markup, tools=self.DEFERRED)
+
+        final = outputs[-1]
+        assert final.text == markup
+        assert final.tool_calls is None
+        assert final.finish_reason == "stop"
+
+    async def test_held_text_stays_outside_later_reasoning(self, tmp_path):
+        outputs = await self._outputs(
+            tmp_path, "a <", {"reasoning_content": "think"}, tools=self.DEFERRED
+        )
+
+        assert outputs[-1].text == "a <think>think</think><"
+
+    async def test_markup_streams_as_text_without_deferred_tools(self, tmp_path):
+        loaded = [{"type": "function", "function": {"name": "mcp__docs__fetch"}}]
+
+        outputs = await self._outputs(tmp_path, self.CALL, "b", tools=loaded)
+
+        assert [o.new_text for o in outputs[:-1]] == [self.CALL, "b"]
+        assert outputs[-1].tool_calls is None
+
+
 class TestStreaming:
     async def test_reasoning_content_and_tool_calls(self, tmp_path):
         seen = {}
@@ -3272,3 +3387,18 @@ class TestLaterSystem:
         ]
 
         assert engine.count_chat_tokens(messages) == len("<system>lead\n\nnote<user>hi")
+
+
+async def test_runtime_body_omits_tools_when_all_are_deferred(tmp_path):
+    seen = {}
+
+    def handler(request):
+        seen.update(json.loads(request.content))
+        return httpx.Response(200, content=_sse())
+
+    engine = _engine_with_transport(tmp_path, handler)
+    tools = [{"type": "function", "function": {"name": "read"}, "_deferred": True}]
+
+    await engine.chat([{"role": "user", "content": "hi"}], tools=tools)
+
+    assert "tools" not in seen

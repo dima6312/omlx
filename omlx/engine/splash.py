@@ -43,6 +43,7 @@ from typing import Any
 import httpx
 from transformers import AutoTokenizer
 
+from ..api.tool_calling import _DEFERRED_TOOL, tools_for_header
 from ..api.utils import _consolidate_system_messages
 from ..exceptions import InvalidRequestError
 from ..gguf import SPLIT_VARIANT, tensor_bytes
@@ -1217,16 +1218,114 @@ class _LiveRequest:
         }
 
 
-class _StreamState:
-    """Accumulates one Splash response stream into oMLX outputs."""
+_INKLING_TOOL_START = "<|message_model|>"
+_INKLING_TOOL_CALL = re.compile(
+    r"<\|message_model\|>[^<]*<\|content_invoke_tool_json\|>"
+    r"(?P<body>.*?)(?:<\|end_message\|>|\Z)",
+    re.S,
+)
 
-    def __init__(self) -> None:
+
+def _inkling_tool_call(
+    match: re.Match[str], allowed: set[str] | frozenset[str]
+) -> dict[str, str] | None:
+    try:
+        body = json.loads(match["body"])
+        if not isinstance(body, dict):
+            return None
+        # Quantized checkpoints sometimes write OpenAI's "arguments" string.
+        args = body.get("args", body.get("arguments", {}))
+        if isinstance(args, str):
+            args = json.loads(args)
+        arguments = json.dumps(args, ensure_ascii=False, allow_nan=False)
+    except (ValueError, RecursionError):
+        return None
+    name = body.get("name")
+    if not isinstance(args, dict) or not isinstance(name, str) or name not in allowed:
+        return None
+    return {
+        "id": f"call_{uuid.uuid4().hex[:24]}",
+        "name": name,
+        "arguments": arguments,
+    }
+
+
+def _inkling_tool_calls(
+    markup: str, allowed: set[str] | frozenset[str]
+) -> tuple[list[dict[str, str]], str]:
+    # Returns the calls and every other character of the markup, in order:
+    # prose, malformed sequences and calls to undeclared tools stay text.
+    calls = []
+    text = []
+    copied = searched = 0
+    while (start := markup.find(_INKLING_TOOL_START, searched)) >= 0:
+        match = _INKLING_TOOL_CALL.match(markup, start)
+        if match is None or (call := _inkling_tool_call(match, allowed)) is None:
+            searched = start + len(_INKLING_TOOL_START)
+            continue
+        calls.append(call)
+        text.append(markup[copied:start])
+        copied = searched = match.end()
+    text.append(markup[copied:])
+    return calls, "".join(text)
+
+
+class _StreamState:
+    """Accumulates one Splash response stream into oMLX outputs.
+
+    Splash parses tool calls only for tools in the request's ``tools`` list,
+    so markup for a deferred tool is held back and parsed at the end.
+    """
+
+    def __init__(self, allowed: set[str] | frozenset[str]) -> None:
+        self.allowed = allowed
         self.text = ""
         self.in_think = False
         self.calls: dict[int, dict[str, str]] = {}
         self.usage: dict[str, Any] = {}
         self.finish_reason = "stop"
         self.first_token_at: float | None = None
+        self.held = ""
+        self.in_tool_markup = False
+
+    def _visible_content(self, content: str) -> str:
+        if not self.allowed:
+            return content
+        if self.in_tool_markup:
+            self.held += content
+            return ""
+        buffered = self.held + content
+        start = buffered.find(_INKLING_TOOL_START)
+        if start >= 0:
+            self.in_tool_markup = True
+            self.held = buffered[start:]
+            return buffered[:start]
+        # Keep a tail that may be the start of a marker split across chunks.
+        keep = next(
+            (
+                size
+                for size in range(
+                    min(len(buffered), len(_INKLING_TOOL_START) - 1), 0, -1
+                )
+                if _INKLING_TOOL_START.startswith(buffered[-size:])
+            ),
+            0,
+        )
+        self.held = buffered[len(buffered) - keep :]
+        return buffered[: len(buffered) - keep]
+
+    def release_held(self) -> str:
+        held, self.held = self.held, ""
+        if self.in_tool_markup:
+            calls, held = _inkling_tool_calls(held, self.allowed)
+            base = max(self.calls, default=-1) + 1
+            for offset, call in enumerate(calls):
+                self.calls[base + offset] = call
+            if calls and self.finish_reason != "length":
+                self.finish_reason = "tool_calls"
+        self.in_tool_markup = False
+        self.text += held
+        return held
 
     def add_choice(self, choice: dict[str, Any]) -> tuple[str, bool]:
         """Apply one streamed choice; returns (new text, produced output)."""
@@ -1237,7 +1336,9 @@ class _StreamState:
             piece += ("" if self.in_think else "<think>") + delta["reasoning_content"]
             self.in_think = True
         if delta.get("content"):
-            piece += ("</think>" if self.in_think else "") + delta["content"]
+            piece += ("</think>" if self.in_think else "") + self._visible_content(
+                delta["content"]
+            )
             self.in_think = False
         for call in delta.get("tool_calls") or []:
             slot = self.calls.setdefault(
@@ -1248,7 +1349,7 @@ class _StreamState:
             slot["name"] += function.get("name") or ""
             slot["arguments"] += function.get("arguments") or ""
         self.text += piece
-        return piece, bool(piece or delta.get("tool_calls"))
+        return piece, bool(piece or delta.get("content") or delta.get("tool_calls"))
 
     def close_think(self) -> str:
         closing = "</think>" if self.in_think else ""
@@ -1758,6 +1859,7 @@ class SplashEngine(BaseEngine):
         body: dict[str, Any],
         request_id: str | None = None,
         path: str = "/v1/chat/completions",
+        allowed: set[str] | frozenset[str] = frozenset(),
     ) -> AsyncIterator[GenerationOutput]:
         """POST a streaming request to Splash and yield oMLX outputs.
 
@@ -1772,7 +1874,7 @@ class SplashEngine(BaseEngine):
             "return_progress": True,
             "stream_options": {"include_usage": True},
         }
-        state = _StreamState()
+        state = _StreamState(allowed=allowed)
         request_id = request_id or uuid.uuid4().hex
         tracker = get_prefill_tracker()
         live = _LiveRequest(time.monotonic(), body.get("max_tokens"))
@@ -1848,7 +1950,7 @@ class SplashEngine(BaseEngine):
 
     @staticmethod
     def _final_output(state: _StreamState) -> GenerationOutput:
-        closing = state.close_think()
+        closing = state.close_think() + state.release_held()
         details = state.usage.get("prompt_tokens_details") or {}
         return GenerationOutput(
             text=state.text,
@@ -1898,8 +2000,8 @@ class SplashEngine(BaseEngine):
         )
         _check_media(messages)
         body["messages"] = splash_messages(messages)
-        if tools:
-            body["tools"] = tools
+        if visible_tools := tools_for_header(tools):
+            body["tools"] = visible_tools
         template_kwargs = kwargs.get("chat_template_kwargs") or {}
         effort = splash_effort(template_kwargs)
         if effort:
@@ -1910,7 +2012,15 @@ class SplashEngine(BaseEngine):
         preserve = template_kwargs.get("preserve_thinking")
         if isinstance(preserve, bool):
             body["preserve_thinking"] = preserve
-        async for output in self._stream(body, kwargs.get("_request_id")):
+        async for output in self._stream(
+            body,
+            kwargs.get("_request_id"),
+            allowed={
+                t["function"]["name"]
+                for t in tools or []
+                if isinstance(t, dict) and t.get(_DEFERRED_TOOL)
+            },
+        ):
             yield output
 
     async def chat(self, messages: list[dict[str, Any]], **kwargs) -> GenerationOutput:
@@ -1922,6 +2032,7 @@ class SplashEngine(BaseEngine):
         # The local template can reject a later system message that Splash
         # renders in place; the folded form has the same text.
         messages = _consolidate_system_messages(messages)
+        tools = tools_for_header(tools)
         template = dict(chat_template_kwargs or {})
         attempts = (
             template,
