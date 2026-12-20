@@ -297,7 +297,7 @@ The admin API for settings, models, downloads, quantization, and benchmarks take
 
 #### Deferred tools in Anthropic Messages
 
-On the batched text and vision engines, `/v1/messages` and `/v1/messages/count_tokens` omit tools marked `defer_loading: true` from the initial prompt. Keep each referenced tool in the request's `tools` list. A successful tool result or system addition that references an undeclared tool returns HTTP 400.
+On the batched text and vision engines and on Splash, `/v1/messages` and `/v1/messages/count_tokens` omit tools marked `defer_loading: true` from the initial prompt. Keep each referenced tool in the request's `tools` list. A successful tool result or system addition that references an undeclared tool returns HTTP 400.
 
 With `cache_control` on a system, tool or message block, oMLX puts the referenced schema in the search result to preserve the cached prefix. Without these markers, oMLX puts loaded tools in the prompt header, which can reduce cache reuse.
 
